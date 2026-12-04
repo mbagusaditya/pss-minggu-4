@@ -1,0 +1,18 @@
+curl -X POST http://localhost:8000/api/courses \
+    -H 'Content-Type: application/json' \
+    -d '{
+        "code": "API001",
+        "title": "Praktikum REST API",
+        "lecturer_id": 1,
+        "description": "Course dibuat melalui API"
+    }'
+
+curl -X PUT http://localhost:8000/api/courses/10001 \
+    -H 'Content-Type: application/json' \
+    -d '{
+        "code": "API002",
+        "title": "Praktikum REST API Lanjutan",
+        "lecturer_id": 1,
+        "description": "Materi REST API CRUD",
+        "is_active": true
+    }'
