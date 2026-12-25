@@ -37,6 +37,41 @@ api = NinjaAPI(title="Simple LMS API", version="1.0")
 api.add_router("/auth/", auth_router)
 
 
+def _scope_cache_suffix(user):
+    if user.role == "ADMIN":
+        return "admin"
+    if user.role == "LECTURER":
+        return f"lecturer:{user.pk}"
+    return f"student:{user.pk}"
+
+
+def _invalidate_lesson_list_and_detail(course_id: int, lesson_id: int | None = None):
+    def _clear():
+        cache.delete(f"course:lessons:{course_id}")
+        if lesson_id is not None:
+            cache.delete(f"lesson:detail:{lesson_id}")
+        # Hapus key list lessons yang umum (scope role/user ditangani TTL singkat)
+        cache.delete_pattern("lessons:list:*") if hasattr(
+            cache, "delete_pattern"
+        ) else None
+
+    transaction.on_commit(_clear)
+
+
+def _invalidate_assignment_list_and_detail(
+    course_id: int, assignment_id: int | None = None
+):
+    def _clear():
+        cache.delete(f"course:assignments:{course_id}")
+        if assignment_id is not None:
+            cache.delete(f"assignment:detail:{assignment_id}")
+        cache.delete_pattern("assignments:list:*") if hasattr(
+            cache, "delete_pattern"
+        ) else None
+
+    transaction.on_commit(_clear)
+
+
 @api.get("/hello")
 def hello(request):
     return {"message": "Selamat datang di Simple LMS API"}
@@ -430,18 +465,25 @@ def to_lesson_out(lesson):
 # --- ENDPOINT LESSON ---
 @api.get("/lessons", auth=jwt_auth, response=list[LessonOut])
 def list_lessons(request, limit: int = 20):
+    if request.auth.role not in ("STUDENT", "LECTURER", "ADMIN"):
+        raise HttpError(403, "Forbidden")
     limit = max(1, min(limit, 100))
-    lessons = Lesson.objects.select_related("course")
+    scope = _scope_cache_suffix(request.auth)
+    key = f"lessons:list:{scope}:limit:{limit}"
+    data = cache.get(key)
+    if data is not None:
+        return data
 
+    lessons = Lesson.objects.select_related("course")
     if request.auth.role == "STUDENT":
         lessons = lessons.filter(course__enrollments__student=request.auth)
     elif request.auth.role == "LECTURER":
         lessons = lessons.filter(course__lecturer=request.auth)
-    elif request.auth.role != "ADMIN":
-        raise HttpError(403, "Forbidden")
 
     lessons = lessons.order_by("course_id", "order")[:limit]
-    return [to_lesson_out(lesson) for lesson in lessons]
+    data = [to_lesson_out(lesson) for lesson in lessons]
+    cache.set(key, data, timeout=120)
+    return data
 
 
 @api.get("/lessons/{lesson_id}", auth=jwt_auth, response=LessonOut)
@@ -449,7 +491,13 @@ def detail_lesson(request, lesson_id: int):
     lesson = get_object_or_404(Lesson.objects.select_related("course"), pk=lesson_id)
     if not can_view_course_content(request.auth, lesson.course):
         raise HttpError(403, "Forbidden")
-    return to_lesson_out(lesson)
+    key = f"lesson:detail:{lesson_id}"
+    data = cache.get(key)
+    if data is not None:
+        return data
+    data = to_lesson_out(lesson)
+    cache.set(key, data, timeout=300)
+    return data
 
 
 @api.post("/lessons", auth=jwt_auth, response={201: LessonOut})
@@ -473,6 +521,7 @@ def create_lesson(request, payload: LessonIn):
     except IntegrityError:
         raise HttpError(400, "Nomor urutan Lesson sudah digunakan pada Course ini")
     invalidate_lessons_cache(course.pk)
+    _invalidate_lesson_list_and_detail(course.pk, lesson.pk)
     return 201, to_lesson_out(lesson)
 
 
@@ -502,8 +551,10 @@ def update_lesson(request, lesson_id: int, payload: LessonIn):
     except IntegrityError:
         raise HttpError(400, "Nomor urutan Lesson sudah digunakan pada Course ini")
     invalidate_lessons_cache(old_course_id)
+    _invalidate_lesson_list_and_detail(old_course_id, lesson.pk)
     if course.pk != old_course_id:
         invalidate_lessons_cache(course.pk)
+        _invalidate_lesson_list_and_detail(course.pk, lesson.pk)
     return to_lesson_out(lesson)
 
 
@@ -544,8 +595,10 @@ def patch_lesson(request, lesson_id: int, payload: LessonPatch):
     except IntegrityError:
         raise HttpError(400, "Nomor urutan Lesson sudah digunakan pada Course ini")
     invalidate_lessons_cache(old_course_id)
+    _invalidate_lesson_list_and_detail(old_course_id, lesson.pk)
     if lesson.course_id != old_course_id:
         invalidate_lessons_cache(lesson.course_id)
+        _invalidate_lesson_list_and_detail(lesson.course_id, lesson.pk)
     return to_lesson_out(lesson)
 
 
@@ -556,8 +609,10 @@ def delete_lesson(request, lesson_id: int):
     if not can_manage_course(request.auth, lesson.course):
         raise HttpError(403, "Forbidden")
     old_course_id = lesson.course_id
+    old_lesson_id = lesson.pk
     lesson.delete()
     invalidate_lessons_cache(old_course_id)
+    _invalidate_lesson_list_and_detail(old_course_id, old_lesson_id)
     return 204, None
 
 
@@ -635,26 +690,35 @@ def save_assignment(obj, data, user):
     with transaction.atomic():
         obj.save()
     invalidate_assignments_cache(obj.course_id)
+    _invalidate_assignment_list_and_detail(obj.course_id, obj.pk)
     if old_course_id is not None and old_course_id != obj.course_id:
         invalidate_assignments_cache(old_course_id)
+        _invalidate_assignment_list_and_detail(old_course_id, obj.pk)
     return to_assignment_out(obj)
 
 
 # --- ENDPOINT ASSIGNMENT ---
 @api.get("/assignments", auth=jwt_auth, response=list[AssignmentOut])
 def list_assignments(request, limit: int = 20):
-    limit = max(1, min(limit, 100))
-    data = Assignment.objects.select_related("course")
-
-    if request.auth.role == "STUDENT":
-        data = data.filter(course__enrollments__student=request.auth)
-    elif request.auth.role == "LECTURER":
-        data = data.filter(course__lecturer=request.auth)
-    elif request.auth.role != "ADMIN":
+    if request.auth.role not in ("STUDENT", "LECTURER", "ADMIN"):
         raise HttpError(403, "Forbidden")
+    limit = max(1, min(limit, 100))
+    scope = _scope_cache_suffix(request.auth)
+    key = f"assignments:list:{scope}:limit:{limit}"
+    data = cache.get(key)
+    if data is not None:
+        return data
 
-    data = data.order_by("id")[:limit]
-    return [to_assignment_out(x) for x in data]
+    data_qs = Assignment.objects.select_related("course")
+    if request.auth.role == "STUDENT":
+        data_qs = data_qs.filter(course__enrollments__student=request.auth)
+    elif request.auth.role == "LECTURER":
+        data_qs = data_qs.filter(course__lecturer=request.auth)
+
+    data_qs = data_qs.order_by("id")[:limit]
+    data = [to_assignment_out(x) for x in data_qs]
+    cache.set(key, data, timeout=120)
+    return data
 
 
 @api.get("/assignments/{assignment_id}", auth=jwt_auth, response=AssignmentOut)
@@ -664,7 +728,13 @@ def detail_assignment(request, assignment_id: int):
     )
     if not can_view_course_content(request.auth, obj.course):
         raise HttpError(403, "Forbidden")
-    return to_assignment_out(obj)
+    key = f"assignment:detail:{assignment_id}"
+    data = cache.get(key)
+    if data is not None:
+        return data
+    data = to_assignment_out(obj)
+    cache.set(key, data, timeout=120)
+    return data
 
 
 @api.post("/assignments", auth=jwt_auth, response={201: AssignmentOut})
@@ -706,8 +776,10 @@ def delete_assignment(request, assignment_id: int):
     if not can_manage_course(request.auth, obj.course):
         raise HttpError(403, "Forbidden")
     old_course_id = obj.course_id
+    old_assignment_id = obj.pk
     obj.delete()
     invalidate_assignments_cache(old_course_id)
+    _invalidate_assignment_list_and_detail(old_course_id, old_assignment_id)
     return 204, None
 
 
