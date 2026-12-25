@@ -1,9 +1,12 @@
 from django.contrib import admin
 
+from users.models import User
+
 from .models import Assignment, Course, Enrollment, Lesson, Submission
 
-admin.site.register(Assignment)
+# admin.site.register(Assignment)
 admin.site.register(Submission)
+admin.site.register(User)
 
 
 @admin.register(Course)
@@ -24,4 +27,12 @@ class LessonAdmin(admin.ModelAdmin):
 class EnrollmentAdmin(admin.ModelAdmin):
     list_display = ("student", "course", "enrolled_at")
     search_fields = ("student__username", "course__title")
+    list_filter = ("course",)
+
+
+@admin.register(Assignment)
+class AssignmentAdmin(admin.ModelAdmin):
+    # Di dalam class AssignmentAdmin yang sudah terdaftar:
+    list_display = ("id", "course", "title", "deadline")
+    search_fields = ("title", "course__code")
     list_filter = ("course",)
