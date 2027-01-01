@@ -8,3 +8,4 @@ django-ninja>=1.4,<2.0
 PyJWT>=2.9,<3
 python-dotenv>=1.0,<2
 django-redis>=5.4,<7
+celery>=5.5,<6

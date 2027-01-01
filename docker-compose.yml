@@ -1,6 +1,5 @@
 services:
-    app:
-        container_name: pss_app_4
+    app: &django_service
         image: pss_app:4
         build: .
         ports:
@@ -11,6 +10,7 @@ services:
             - .:/app
         depends_on:
             - db
+
     db:
         image: postgres:17-alpine
         environment:
@@ -19,12 +19,60 @@ services:
             POSTGRES_PASSWORD: ${DB_PASSWORD}
         volumes:
             - postgres_data:/var/lib/postgresql/data
+
     redis:
         image: redis:7-alpine
         restart: unless-stopped
         volumes:
             - redis_data:/data
 
+    rabbitmq:
+        image: rabbitmq:4-management
+        restart: unless-stopped
+        environment:
+            RABBITMQ_DEFAULT_USER: lms
+            RABBITMQ_DEFAULT_PASS: lms_dev_password
+        ports:
+            - "127.0.0.1:15672:15672"
+        volumes:
+            - rabbitmq_data:/var/lib/rabbitmq
+        healthcheck:
+            test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+            interval: 10s
+            timeout: 5s
+            retries: 10
+
+    celery_worker:
+        <<: *django_service
+        ports: []
+        entrypoint: []
+        command: celery -A config worker -l info --concurrency=2
+        healthcheck:
+            disable: true
+        depends_on:
+            db:
+                condition: service_started
+            redis:
+                condition: service_started
+            rabbitmq:
+                condition: service_healthy
+
+    celery_beat:
+        <<: *django_service
+        ports: []
+        entrypoint: []
+        command: celery -A config beat -l info --schedule=/tmp/celerybeat-schedule
+        healthcheck:
+            disable: true
+        depends_on:
+            db:
+                condition: service_started
+            redis:
+                condition: service_started
+            rabbitmq:
+                condition: service_healthy
+
 volumes:
     postgres_data:
     redis_data:
+    rabbitmq_data:

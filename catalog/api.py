@@ -6,6 +6,7 @@ from django.core.cache import cache
 from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from kombu.exceptions import OperationalError
 from ninja import NinjaAPI, Schema
 from ninja.errors import HttpError
 
@@ -31,6 +32,8 @@ from users.permissions import (
     can_view_submission,
     require_roles,
 )
+
+from .tasks import build_course_summary
 
 api = NinjaAPI(title="Simple LMS API", version="1.0")
 
@@ -966,3 +969,15 @@ def delete_submission(request, submission_id: int):
     obj = get_object_or_404(Submission, pk=submission_id)
     obj.delete()
     return 204, None
+
+
+@api.post("/courses/{course_id}/generate-summary", auth=jwt_auth, response={202: dict})
+def generate_course_summary(request, course_id: int):
+    course = get_object_or_404(Course, pk=course_id)
+    if not can_manage_course(request.auth, course):
+        raise HttpError(403, "Forbidden")
+    try:
+        task = build_course_summary.apply_async(args=[course.pk], retry=False)
+    except OperationalError:
+        raise HttpError(503, "Message broker unavailable")
+    return 202, {"message": "Course summary queued", "task_id": task.id}
